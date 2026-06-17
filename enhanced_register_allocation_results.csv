@@ -1,0 +1,729 @@
+import random
+import time
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from collections import deque, defaultdict
+import matplotlib.pyplot as plt
+
+# ----------------------------
+# Enhanced RegisterAllocationRL with Corrected Spill Detection
+# ----------------------------
+class RegisterAllocationRL:
+    def __init__(
+        self,
+        state_size=16,
+        max_action_size=300,
+        hidden_size=128,
+        num_hidden_layers=4,
+        lr=1e-3,
+        gamma=0.995,
+        batch_size=64,
+        memory_size=20000,
+        epsilon_start=1.0,
+        epsilon_min=0.05,
+        epsilon_decay=0.999,
+        target_update_every=50,
+        device=None,
+        use_double_dqn=True
+    ):
+        self.state_size = state_size
+        self.max_action_size = max_action_size
+        self.hidden_size = hidden_size
+        self.num_hidden_layers = num_hidden_layers
+        self.lr = lr
+        self.gamma = gamma
+        self.batch_size = batch_size
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.use_double_dqn = use_double_dqn
+
+        # networks
+        self.model = self._build_enhanced_model().to(self.device)
+        self.target_model = self._build_enhanced_model().to(self.device)
+        self.target_model.load_state_dict(self.model.state_dict())
+        self.target_model.eval()
+
+        self.optimizer = optim.Adam(self.model.parameters(), lr=lr, weight_decay=1e-5)
+        self.criterion = nn.SmoothL1Loss()
+        self.scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            self.optimizer, mode='max', factor=0.5, patience=50
+        )
+
+        # replay
+        self.memory = deque(maxlen=memory_size)
+        self.train_steps = 0
+        self.target_update_every = target_update_every
+
+        # exploration
+        self.epsilon = epsilon_start
+        self.epsilon_min = epsilon_min
+        self.epsilon_decay = epsilon_decay
+
+        # normalization running stats for features
+        self._feat_count = 0
+        self._feat_mean = np.zeros(self.state_size, dtype=np.float64)
+        self._feat_var = np.ones(self.state_size, dtype=np.float64)
+
+        # training history
+        self.training_history = defaultdict(list)
+
+        print(f"✅ Enhanced RL Allocator on {self.device}: {num_hidden_layers} hidden layers, {hidden_size} nodes")
+        print(f"📊 Network architecture: {self._get_network_architecture()}")
+        print(f"🎯 Max action size: {max_action_size}")
+
+    def _build_enhanced_model(self):
+        layers = []
+
+        # Input layer
+        layers.append(nn.Linear(self.state_size, self.hidden_size))
+        layers.append(nn.BatchNorm1d(self.hidden_size))
+        layers.append(nn.ReLU())
+        layers.append(nn.Dropout(0.2))
+
+        current_size = self.hidden_size
+
+        # Hidden layers with gradual size reduction
+        for i in range(self.num_hidden_layers):
+            # Calculate next layer size
+            if i < self.num_hidden_layers - 1:
+                next_size = max(64, current_size // (1 if i < 2 else 2))
+            else:
+                next_size = current_size
+
+            layers.append(nn.Linear(current_size, next_size))
+            layers.append(nn.BatchNorm1d(next_size))
+            layers.append(nn.ReLU())
+            layers.append(nn.Dropout(0.1 + i * 0.05))
+
+            current_size = next_size
+
+        # Output layer
+        layers.append(nn.Linear(current_size, self.max_action_size))
+
+        return nn.Sequential(*layers)
+
+    def _get_network_architecture(self):
+        arch = []
+        for layer in self.model:
+            if isinstance(layer, nn.Linear):
+                arch.append(f"{layer.in_features}→{layer.out_features}")
+        return " → ".join(arch)
+
+    # Normalization utilities
+    def _update_feature_stats(self, feats):
+        x = np.asarray(feats, dtype=np.float64)
+        if self._feat_count == 0:
+            self._feat_mean[:] = x
+            self._feat_var[:] = 1.0
+            self._feat_count = 1
+            return
+        self._feat_count += 1
+        old_mean = self._feat_mean.copy()
+        self._feat_mean += (x - old_mean) / self._feat_count
+        self._feat_var += (x - old_mean) * (x - self._feat_mean)
+
+    def _normalize(self, feats):
+        if self._feat_count < 2:
+            return feats.astype(np.float32)
+        mean = self._feat_mean
+        var = np.maximum(self._feat_var / (self._feat_count - 1), 1e-6)
+        return ((feats - mean) / np.sqrt(var)).astype(np.float32)
+
+    # Replay buffer
+    def remember(self, state, action, reward, next_state, done):
+        self.memory.append((state, action, reward, next_state, done))
+
+    # Action selection
+    def act(self, state, available_actions, training=True):
+        if training and np.random.random() <= self.epsilon:
+            return random.choice(available_actions)
+
+        self.model.eval()
+        with torch.no_grad():
+            s = torch.FloatTensor(state).unsqueeze(0).to(self.device)
+            q_values = self.model(s).cpu().numpy()[0]
+        self.model.train()
+
+        # Filter Q-values for available actions only
+        available_q = [(a, q_values[a]) for a in available_actions if a < len(q_values)]
+
+        if not available_q:
+            return random.choice(available_actions)
+
+        best_action = max(available_q, key=lambda x: x[1])[0]
+        return best_action
+
+    # Learning step
+    def replay(self):
+        if len(self.memory) < self.batch_size:
+            return 0.0
+
+        batch = random.sample(self.memory, self.batch_size)
+        states, actions, rewards, next_states, dones = zip(*batch)
+
+        states = torch.FloatTensor(np.array(states)).to(self.device)
+        actions = torch.LongTensor(np.array(actions)).to(self.device)
+        rewards = torch.FloatTensor(np.array(rewards)).to(self.device)
+        next_states = torch.FloatTensor(np.array(next_states)).to(self.device)
+        dones = torch.BoolTensor(np.array(dones)).to(self.device)
+
+        current_q = self.model(states).gather(1, actions.unsqueeze(1)).squeeze()
+
+        with torch.no_grad():
+            if self.use_double_dqn:
+                next_actions = torch.argmax(self.model(next_states), dim=1)
+                next_q_vals = self.target_model(next_states).gather(1, next_actions.unsqueeze(1)).squeeze()
+            else:
+                next_q_vals = self.target_model(next_states).max(1)[0]
+
+            target_q = rewards + (self.gamma * next_q_vals * (~dones))
+
+        loss = self.criterion(current_q, target_q)
+
+        self.optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+        self.optimizer.step()
+
+        # update target periodically
+        self.train_steps += 1
+        if self.train_steps % self.target_update_every == 0:
+            self.target_model.load_state_dict(self.model.state_dict())
+
+        # epsilon decay
+        if self.epsilon > self.epsilon_min:
+            self.epsilon *= self.epsilon_decay
+
+        return loss.item()
+
+    def _generate_interference_graph(self, n, p=0.2, seed=None):
+        if seed is not None:
+            random.seed(seed)
+        nodes = list(range(n))
+        adj = {i: set() for i in nodes}
+        for i in range(n):
+            for j in range(i + 1, n):
+                if random.random() < p:
+                    adj[i].add(j)
+                    adj[j].add(i)
+        return adj
+
+    def _generate_spill_costs(self, n):
+        return {i: (15.0 if i % 5 == 0 else (8.0 if i % 3 == 0 else 1.0)) for i in range(n)}
+
+    def _classify_spill_decision(self, node_degree, K):
+        """Classify spill DECISION based on user's definition: avoidable if degree < K, unavoidable if degree >= K"""
+        if node_degree < K:
+            return "avoidable"  # Bad decision: could have been colored
+        else:
+            return "unavoidable"  # Good decision: necessary due to high interference
+
+    def _estimate_minimum_spills(self, adj, K):
+        """Estimate the minimum number of spills required using graph coloring heuristics"""
+        nodes = list(adj.keys())
+        if not nodes:
+            return 0
+
+        # Estimate using maximum degree and K
+        max_degree = max(len(adj[n]) for n in nodes)
+        min_spills_estimate = max(0, (max_degree + 1 - K)) // 2
+
+        return min_spills_estimate
+
+    def _extract_state_features(self, adj, spill_costs, K, nodes, removed, allocation=None):
+        remaining_nodes = nodes - removed
+        if not remaining_nodes:
+            return np.zeros(self.state_size, dtype=np.float32)
+
+        degrees = [len(adj[n]) for n in remaining_nodes]
+        costs = [spill_costs.get(n, 1.0) for n in remaining_nodes]
+        n_remaining = len(remaining_nodes)
+        n_total = len(nodes)
+
+        # Calculate graph properties for spill necessity estimation
+        max_degree = max(degrees) if degrees else 0
+        min_necessary_spills = self._estimate_minimum_spills(adj, K)
+
+        # Calculate strategic spill metrics
+        high_degree_nodes = len([d for d in degrees if d >= K])
+        low_degree_nodes = len([d for d in degrees if d < K])
+
+        # Strategic spill pressure: ratio of high-degree to low-degree nodes
+        spill_pressure = high_degree_nodes / max(1, low_degree_nodes)
+
+        features = [
+            n_remaining / n_total,
+            np.mean(degrees) / (K + 1),
+            max_degree / (K + 1),
+            min(degrees) / (K + 1) if degrees else 0.0,
+            np.std(degrees) / (K + 1) if len(degrees) > 1 else 0.0,
+            np.mean(costs) / 15.0,
+            max(costs) / 15.0 if costs else 0.0,
+            min(costs) / 15.0 if costs else 0.0,
+            low_degree_nodes / max(1, n_remaining),  # Easy-to-color nodes
+            K / 10.0,
+            np.median(degrees) / (K + 1) if degrees else 0.0,
+            high_degree_nodes / max(1, n_remaining),  # Hard-to-color nodes
+            np.sum(degrees) / (n_remaining * max(1, K)),
+            len(removed) / n_total,
+            min_necessary_spills / max(1, n_total),
+            spill_pressure  # Strategic spill pressure
+        ]
+
+        return np.array(features, dtype=np.float32)
+
+    def _solve_with_rl(self, interference_adj, K, spill_costs=None, training=True):
+        adj = {n: set(neighs) for n, neighs in interference_adj.items()}
+        nodes = set(adj.keys())
+        original_adj = {n: set(neighs) for n, neighs in interference_adj.items()}
+
+        if spill_costs is None:
+            spill_costs = {n: 1.0 for n in nodes}
+
+        stack = []
+        removed = set()
+        total_reward = 0.0
+        experiences = []
+
+        # Track ALL spill decisions for strategic analysis (FIXED)
+        spill_decisions = []  # (node, degree, decision_type, cost)
+
+        while len(removed) < len(nodes):
+            state_raw = self._extract_state_features(adj, spill_costs, K, nodes, removed, {})
+            if training:
+                self._update_feature_stats(state_raw)
+            state = self._normalize(state_raw)
+
+            # Always let RL choose which node to remove (spill), including low-degree ones
+            remaining_nodes = list(nodes - removed)
+            if len(remaining_nodes) > self.max_action_size:
+                remaining_nodes = random.sample(remaining_nodes, self.max_action_size)
+
+            available_actions = list(range(len(remaining_nodes)))
+            action_index = self.act(state, available_actions, training=training)
+            chosen_node = remaining_nodes[action_index]
+
+            stack.append((chosen_node, True))  # This is a spill decision
+            removed.add(chosen_node)
+
+            # Track spill decision for strategic analysis (FIXED)
+            node_degree = len(original_adj[chosen_node])
+            node_cost = spill_costs.get(chosen_node, 1.0)
+            decision_type = self._classify_spill_decision(node_degree, K)
+            spill_decisions.append((chosen_node, node_degree, decision_type, node_cost))
+
+            for m in list(adj[chosen_node]):
+                if m in adj:
+                    adj[m].discard(chosen_node)
+            adj[chosen_node].clear()
+
+            # STRATEGIC REWARD CALCULATION - Based on user's definition
+            if node_degree < K:
+                # BIG PENALTY: Spilling low-degree node (avoidable spill decision)
+                reward = -3.0 * (node_cost / 15.0)  # Heavy penalty
+            else:
+                # SMALL PENALTY: Spilling high-degree node (unavoidable spill decision)
+                reward = -0.5 * (node_cost / 15.0)  # Light penalty
+
+            next_state_raw = self._extract_state_features(adj, spill_costs, K, nodes, removed, {})
+            if training:
+                self._update_feature_stats(next_state_raw)
+            next_state = self._normalize(next_state_raw)
+
+            experiences.append((state, action_index, reward, next_state, False))
+            total_reward += reward
+
+        # COLORING PHASE - Track final spills separately
+        allocation = {}
+        spilled = set()
+        unavoidable_final_spills = set()
+        avoidable_final_spills = set()
+
+        # First pass: try to color everything
+        temp_stack = stack.copy()
+        while temp_stack:
+            n, was_spill_candidate = temp_stack.pop()
+            used_colors = {allocation.get(neigh) for neigh in original_adj.get(n, set()) if neigh in allocation}
+            assigned = next((c for c in range(K) if c not in used_colors), None)
+
+            if assigned is None:
+                spilled.add(n)
+                # Classify final spills
+                node_degree = len(original_adj[n])
+                if node_degree < K:
+                    avoidable_final_spills.add(n)
+                else:
+                    unavoidable_final_spills.add(n)
+            else:
+                allocation[n] = assigned
+
+        # Apply penalties for final spills
+        for spilled_node in spilled:
+            spill_cost = spill_costs.get(spilled_node, 1.0)
+            if spilled_node in avoidable_final_spills:
+                # Additional penalty for avoidable final spills
+                reward = -1.0 * (spill_cost / 15.0)
+            else:
+                # Small penalty for unavoidable final spills
+                reward = -0.2 * (spill_cost / 15.0)
+            total_reward += reward
+
+        # BONUS: Reward for successfully coloring spill candidates
+        for n, was_spill_candidate in stack:
+            if n in allocation and was_spill_candidate:
+                node_degree = len(original_adj[n])
+                node_cost = spill_costs.get(n, 1.0)
+
+                if node_degree >= K:
+                    # EXCELLENT: Colored a high-degree node we thought would spill
+                    coloring_bonus = 2.0 + (node_cost / 20.0)
+                else:
+                    # GOOD: Colored a low-degree node (as expected)
+                    coloring_bonus = 0.5 + (node_cost / 20.0)
+
+                total_reward += coloring_bonus
+
+        # CORRECTED STRATEGIC ACCURACY CALCULATION - Based on SPILL DECISIONS (FIXED)
+        total_spill_decisions = len(spill_decisions)
+
+        # Count avoidable SPILL DECISIONS (degree < K)
+        avoidable_decisions = len([d for d in spill_decisions if d[2] == "avoidable"])
+
+        if total_spill_decisions > 0:
+            # Strategic Accuracy = 1 - (avoidable_decisions / total_spill_decisions)
+            strategic_accuracy = 1.0 - (avoidable_decisions / total_spill_decisions)
+        else:
+            strategic_accuracy = 1.0  # No decisions made
+
+        # Calculate traditional success ratio
+        total_nodes = len(nodes)
+        traditional_success = len(allocation) / total_nodes if total_nodes > 0 else 0.0
+
+        # Calculate coloring efficiency (how well we colored nodes that could be colored)
+        nodes_that_could_be_colored = total_nodes - len(unavoidable_final_spills)
+        if nodes_that_could_be_colored > 0:
+            coloring_efficiency = len(allocation) / nodes_that_could_be_colored
+        else:
+            coloring_efficiency = 0.0
+
+        # FINAL PERFORMANCE REWARDS - Based on strategic metrics
+        if strategic_accuracy > 0.9:
+            total_reward += 3.0  # Big bonus for excellent strategic decisions
+        elif strategic_accuracy > 0.8:
+            total_reward += 2.0  # Good bonus
+        elif strategic_accuracy > 0.7:
+            total_reward += 1.0  # Decent bonus
+
+        if coloring_efficiency > 0.9:
+            total_reward += 2.0
+
+        stats = {
+            "nodes_total": len(nodes),
+            "nodes_assigned": len(allocation),
+            "nodes_spilled": len(spilled),
+            "unavoidable_final_spills": len(unavoidable_final_spills),
+            "avoidable_final_spills": len(avoidable_final_spills),
+            "strategic_accuracy": strategic_accuracy,  # CORRECTED: Based on spill decisions
+            "traditional_success": traditional_success,
+            "coloring_efficiency": coloring_efficiency,
+            "total_reward": total_reward,
+            "total_spill_decisions": total_spill_decisions,
+            "avoidable_decisions": avoidable_decisions,
+            "unavoidable_decisions": len([d for d in spill_decisions if d[2] == "unavoidable"])
+        }
+
+        return allocation, spilled, stats, experiences
+
+    # Enhanced training with curriculum
+    def train_on_problems(
+        self,
+        num_episodes=500,
+        graph_size_range=(30, 60),
+        K_values=[3, 4, 5],
+        p_values=[0.1, 0.15, 0.2],
+        seed=None,
+        verbose=True
+    ):
+        if seed is not None:
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
+
+        if verbose:
+            print(f"🚀 Training for {num_episodes} episodes | graph_size_range={graph_size_range} | LR={self.lr}")
+
+        for episode in range(1, num_episodes + 1):
+            if episode < num_episodes // 3:
+                current_range = (graph_size_range[0], graph_size_range[0] + (graph_size_range[1] - graph_size_range[0]) // 3)
+            elif episode < 2 * num_episodes // 3:
+                current_range = (graph_size_range[0] + (graph_size_range[1] - graph_size_range[0]) // 3,
+                               graph_size_range[0] + 2 * (graph_size_range[1] - graph_size_range[0]) // 3)
+            else:
+                current_range = graph_size_range
+
+            graph_size = random.randint(current_range[0], current_range[1])
+            K = random.choice(K_values)
+            p = random.choice(p_values)
+
+            graph = self._generate_interference_graph(graph_size, p, seed=episode)
+            spill_costs = self._generate_spill_costs(graph_size)
+
+            allocation, spilled, stats, experiences = self._solve_with_rl(graph, K, spill_costs, training=True)
+
+            for exp in experiences:
+                self.remember(*exp)
+
+            loss = self.replay()
+
+            # Track strategic metrics
+            self.training_history['episodes'].append(episode)
+            self.training_history['rewards'].append(stats['total_reward'])
+            self.training_history['spills'].append(stats['nodes_spilled'])
+            self.training_history['unavoidable_final_spills'].append(stats['unavoidable_final_spills'])
+            self.training_history['avoidable_final_spills'].append(stats['avoidable_final_spills'])
+            self.training_history['strategic_accuracy'].append(stats['strategic_accuracy'])  # CORRECTED
+            self.training_history['traditional_success'].append(stats['traditional_success'])
+            self.training_history['coloring_efficiency'].append(stats['coloring_efficiency'])
+            self.training_history['epsilon'].append(self.epsilon)
+            self.training_history['losses'].append(loss)
+            self.training_history['graph_sizes'].append(graph_size)
+            self.training_history['total_spill_decisions'].append(stats['total_spill_decisions'])
+            self.training_history['avoidable_decisions'].append(stats['avoidable_decisions'])
+            self.training_history['unavoidable_decisions'].append(stats['unavoidable_decisions'])
+
+            if episode % 100 == 0 and self.training_history['strategic_accuracy']:
+                recent_accuracy = np.mean(self.training_history['strategic_accuracy'][-100:])
+                self.scheduler.step(recent_accuracy)
+                if verbose:
+                    current_lr = self.optimizer.param_groups[0]['lr']
+                    print(f"📉 LR updated to {current_lr:.2e} based on strategic accuracy: {recent_accuracy:.3f}")
+
+            if verbose and episode % 20 == 0:
+                recent_accuracy = np.mean(self.training_history['strategic_accuracy'][-50:]) if self.training_history['strategic_accuracy'] else 0.0
+                recent_avoidable_decisions = np.mean(self.training_history['avoidable_decisions'][-50:]) if self.training_history['avoidable_decisions'] else 0.0
+                recent_efficiency = np.mean(self.training_history['coloring_efficiency'][-50:]) if self.training_history['coloring_efficiency'] else 0.0
+                recent_loss = np.mean([l for l in self.training_history['losses'][-50:] if l > 0]) if self.training_history['losses'] else 0.0
+                current_lr = self.optimizer.param_groups[0]['lr']
+                print(f"📊 Ep {episode}/{num_episodes} | Size {graph_size} | Avoidable Decisions: {recent_avoidable_decisions:.1f} | Accuracy: {recent_accuracy:.3f} | Efficiency: {recent_efficiency:.3f} | Loss: {recent_loss:.5f} | Eps: {self.epsilon:.3f} | LR: {current_lr:.2e}")
+
+        if verbose:
+            print("✅ Training completed.")
+        return self.training_history
+
+    # Advanced Curriculum Learning
+    def advanced_curriculum_training(self):
+        stages = [
+            (200, (30, 50), [3, 4], [0.1, 0.15]),
+            (300, (50, 80), [3, 4, 5], [0.15, 0.2]),
+            (400, (80, 120), [4, 5, 6], [0.2, 0.25]),
+            (300, (100, 150), [5, 6, 7], [0.2, 0.3]),
+            (200, (150, 200), [6, 7, 8], [0.25, 0.35])
+        ]
+
+        total_history = defaultdict(list)
+
+        for i, (episodes, size_range, K_vals, p_vals) in enumerate(stages):
+            print(f"\n🎯 Stage {i+1}/{len(stages)}: size={size_range}, K={K_vals}, p={p_vals}")
+
+            if i > 0:
+                for param_group in self.optimizer.param_groups:
+                    param_group['lr'] *= 0.8
+                print(f"📉 Adjusted learning rate to {self.optimizer.param_groups[0]['lr']:.2e}")
+
+            history = self.train_on_problems(
+                num_episodes=episodes,
+                graph_size_range=size_range,
+                K_values=K_vals,
+                p_values=p_vals,
+                verbose=True
+            )
+
+            for k, v in history.items():
+                total_history[k].extend(v)
+
+            self.save(f"register_alloc_stage_{i+1}.pth")
+
+        return total_history
+
+    def evaluate(self, graph_size=100, num_tests=100, K=4, p=0.15):
+        print(f"🧪 Evaluating on {num_tests} problems (size={graph_size}, K={K}, p={p})")
+        strategic_accuracies = []
+        traditional_successes = []
+        avoidable_decisions_list = []
+        unavoidable_decisions_list = []
+        coloring_efficiencies = []
+        total_rewards = []
+
+        for t in range(num_tests):
+            graph = self._generate_interference_graph(graph_size, p, seed=1000 + t)
+            spill_costs = self._generate_spill_costs(graph_size)
+            allocation, spilled, stats, _ = self._solve_with_rl(graph, K, spill_costs, training=False)
+            strategic_accuracies.append(stats['strategic_accuracy'])
+            traditional_successes.append(stats['traditional_success'])
+            avoidable_decisions_list.append(stats['avoidable_decisions'])
+            unavoidable_decisions_list.append(stats['unavoidable_decisions'])
+            coloring_efficiencies.append(stats['coloring_efficiency'])
+            total_rewards.append(stats['total_reward'])
+
+        avg_strategic_accuracy = float(np.mean(strategic_accuracies))
+        avg_traditional_success = float(np.mean(traditional_successes))
+        avg_avoidable_decisions = float(np.mean(avoidable_decisions_list))
+        avg_unavoidable_decisions = float(np.mean(unavoidable_decisions_list))
+        avg_efficiency = float(np.mean(coloring_efficiencies))
+        avg_reward = float(np.mean(total_rewards))
+
+        print(f"🎯 CORRECTED STRATEGIC ACCURACY: {avg_strategic_accuracy:.3f} (Based on Spill Decisions)")
+        print(f"📊 Traditional Success: {avg_traditional_success:.3f} | Coloring Efficiency: {avg_efficiency:.3f}")
+        print(f"🔴 Avoidable Decisions: {avg_avoidable_decisions:.2f} | 🟢 Unavoidable Decisions: {avg_unavoidable_decisions:.2f}")
+        print(f"💰 Avg Reward: {avg_reward:.3f}")
+
+        return avg_strategic_accuracy, avg_traditional_success, avg_efficiency, avg_reward
+
+    def realistic_evaluation(self, num_tests=50):
+        test_cases = [
+            (100, 4, 0.15),
+            (200, 4, 0.1),
+            (150, 6, 0.2),
+            (80, 3, 0.25),
+            (250, 4, 0.08),
+        ]
+
+        results = {}
+        for size, K, p in test_cases:
+            print(f"🧪 Testing: size={size}, K={K}, p={p}")
+            accuracy, success, efficiency, reward = self.evaluate(size, num_tests//len(test_cases), K, p)
+            results[(size, K, p)] = (accuracy, success, efficiency, reward)
+
+        print("\n📊 CORRECTED STRATEGIC EVALUATION SUMMARY:")
+        for (size, K, p), (accuracy, success, efficiency, reward) in results.items():
+            print(f"  Size {size}, K={K}, p={p}: Strategic Accuracy={accuracy:.3f}, Success={success:.3f}, Efficiency={efficiency:.3f}")
+
+        return results
+
+    def plot_training_progress(self, history=None):
+        if history is None:
+            history = self.training_history
+
+        if not history['episodes']:
+            print("No training data to plot")
+            return
+
+        fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(15, 10))
+
+        # Strategic Accuracy (Key Metric) - NOW CORRECTED
+        ax1.plot(history['episodes'], history['strategic_accuracy'], 'b-', alpha=0.6, label='Strategic Accuracy')
+        if len(history['episodes']) > 50:
+            window = min(50, len(history['episodes']) // 10)
+            accuracy_smooth = np.convolve(history['strategic_accuracy'], np.ones(window)/window, mode='valid')
+            ax1.plot(history['episodes'][window-1:], accuracy_smooth, 'r-', linewidth=2, label=f'Moving Avg ({window})')
+        ax1.set_xlabel('Episode')
+        ax1.set_ylabel('Strategic Accuracy')
+        ax1.set_title('CORRECTED Strategic Accuracy\n(1 - Avoidable Decisions / Total Decisions)')
+        ax1.legend()
+        ax1.grid(True)
+
+        # Spill Decisions Breakdown
+        ax2.plot(history['episodes'], history['avoidable_decisions'], 'r-', alpha=0.8, label='Avoidable Decisions', linewidth=2)
+        ax2.plot(history['episodes'], history['unavoidable_decisions'], 'g-', alpha=0.6, label='Unavoidable Decisions', linewidth=1)
+        ax2.set_xlabel('Episode')
+        ax2.set_ylabel('Number of Decisions')
+        ax2.set_title('Spill Decision Breakdown\nFocus: Minimize Red (Avoidable) Decisions')
+        ax2.legend()
+        ax2.grid(True)
+
+        # Loss
+        losses = [l for l in history['losses'] if l > 0]
+        episodes_with_loss = [history['episodes'][i] for i, l in enumerate(history['losses']) if l > 0]
+        if losses:
+            ax3.semilogy(episodes_with_loss, losses, 'r-', alpha=0.6)
+            ax3.set_xlabel('Episode')
+            ax3.set_ylabel('Loss (log scale)')
+            ax3.set_title('Training Loss')
+            ax3.grid(True)
+
+        # Final Spills vs Decisions
+        if 'avoidable_decisions' in history and 'avoidable_final_spills' in history:
+            episodes = history['episodes']
+            avoidable_decisions = history['avoidable_decisions']
+            avoidable_final_spills = history['avoidable_final_spills']
+
+            if len(episodes) > 50:
+                decisions_smooth = np.convolve(avoidable_decisions, np.ones(window)/window, mode='valid')
+                spills_smooth = np.convolve(avoidable_final_spills, np.ones(window)/window, mode='valid')
+                ax4.plot(episodes[window-1:], decisions_smooth, 'red', label='Avoidable Decisions', linewidth=2)
+                ax4.plot(episodes[window-1:], spills_smooth, 'orange', label='Avoidable Final Spills', linewidth=2)
+            else:
+                ax4.plot(episodes, avoidable_decisions, 'red', label='Avoidable Decisions', alpha=0.8)
+                ax4.plot(episodes, avoidable_final_spills, 'orange', label='Avoidable Final Spills', alpha=0.8)
+
+            ax4.set_xlabel('Episode')
+            ax4.set_ylabel('Count')
+            ax4.set_title('Decisions vs Final Spills\nRed=All Bad Decisions, Orange=Actual Bad Spills')
+            ax4.legend()
+            ax4.grid(True)
+
+        plt.tight_layout()
+        plt.show()
+
+    def save(self, path):
+        torch.save({
+            'model_state': self.model.state_dict(),
+            'target_state': self.target_model.state_dict(),
+            'optimizer_state': self.optimizer.state_dict(),
+            'scheduler_state': self.scheduler.state_dict(),
+            'epsilon': self.epsilon,
+            'feat_count': self._feat_count,
+            'feat_mean': self._feat_mean,
+            'feat_var': self._feat_var,
+            'training_history': dict(self.training_history)
+        }, path)
+        print(f"💾 Saved model to {path}")
+
+    def load(self, path):
+        data = torch.load(path, map_location=self.device)
+        self.model.load_state_dict(data['model_state'])
+        self.target_model.load_state_dict(data.get('target_state', data['model_state']))
+        self.optimizer.load_state_dict(data.get('optimizer_state', self.optimizer.state_dict()))
+        if 'scheduler_state' in data:
+            self.scheduler.load_state_dict(data['scheduler_state'])
+        self.epsilon = data.get('epsilon', self.epsilon)
+        self._feat_count = data.get('feat_count', self._feat_count)
+        self._feat_mean = data.get('feat_mean', self._feat_mean)
+        self._feat_var = data.get('feat_var', self._feat_var)
+        if 'training_history' in data:
+            self.training_history.update(data['training_history'])
+        print(f"📂 Loaded model from {path}")
+
+# ----------------------------
+# Main
+# ----------------------------
+if __name__ == "__main__":
+    agent = RegisterAllocationRL(
+        state_size=16,
+        max_action_size=300,
+        hidden_size=128,
+        num_hidden_layers=5,
+        lr=1e-3,
+        batch_size=64,
+        target_update_every=100,
+        epsilon_decay=0.995,
+        epsilon_min=0.01,
+        use_double_dqn=True,
+        memory_size=50000
+    )
+
+    print("🚀 Starting FIXED Strategic Spill Detection Training...")
+    print("🎯 Key Fix: Accuracy now based on SPILL DECISIONS, not final spills")
+    print("📊 Strategic Accuracy = 1 - (avoidable_decisions / total_decisions)")
+
+    total_history = agent.advanced_curriculum_training()
+
+    print("\n🎯 Final CORRECTED Strategic Evaluation...")
+    eval_results = agent.realistic_evaluation(num_tests=50)
+
+    agent.plot_training_progress(total_history)
+
+    agent.save("register_alloc_fixed_strategic.pth")
+
+    print("✅ All fixed strategic training completed!")
